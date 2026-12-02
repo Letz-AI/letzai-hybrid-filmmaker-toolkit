@@ -23,6 +23,7 @@ function renderOnce(out, fn) {
 }
 const { DEFAULT_LAYOUT } = require('./canvas');
 const { suggestTake } = require('./ai');
+const color = require('./color');
 
 const FILE_NAME = 'letzai-kit.json';
 const SCHEMA = 1;
@@ -33,6 +34,7 @@ const DEFAULTS = () => ({
   prefix: 'Film',
   naming: { pad: { scene: 0, shot: 0, take: 0 }, ratingInFilename: false },
   folders: [],
+  files: [], // single clips added by hand, wherever they are (a folder in `folders` is scanned, these are just taken)
   ignoreDirs: ['cuts', 'proxy', 'proxies', 'node_modules'],
   proxyDirs: ['Proxy', 'Proxies'],
   shotList: [],
@@ -41,6 +43,9 @@ const DEFAULTS = () => ({
   sent: {},
   playback: { prepare: true },
   snippets: { maxSeconds: 30, height: 1080, lossless: false, encoder: 'auto' },
+  // camera log footage: `snippets` converts it to Rec.709 when it is cut for LetzAI, `defaultInput` is the profile of
+  // clips that neither say what they are nor were set by hand ('' = leave them alone)
+  color: { snippets: true, defaultInput: '' },
   history: [],
 });
 
@@ -89,6 +94,7 @@ class Project extends EventEmitter {
       snippets: { ...d.snippets, ...raw.snippets },
       sent: { ...(raw.sent || {}) },
       playback: { ...d.playback, ...(raw.playback || {}) },
+      color: { ...d.color, ...(raw.color || {}) },
     };
     return this;
   }
@@ -103,7 +109,7 @@ class Project extends EventEmitter {
     clearTimeout(this._saveTimer);
     // Drop empty metadata so the file stays small.
     for (const [k, m] of Object.entries(this.state.clips)) {
-      const keep = m.rating || m.print || m.note || m.skip || (m.tags && m.tags.length) || (m.marks && m.marks.length) || (m.cuts && m.cuts.length) || (m.ai && m.ai.length) || m.slate || m.orig;
+      const keep = m.rating || m.print || m.note || m.skip || (m.tags && m.tags.length) || (m.marks && m.marks.length) || (m.cuts && m.cuts.length) || (m.ai && m.ai.length) || m.slate || m.orig || m.color || m.cutSig || m.assets;
       if (!keep) delete this.state.clips[k];
     }
     this.state.history = this.state.history.slice(0, 100);
@@ -126,7 +132,7 @@ class Project extends EventEmitter {
     if (this.scanning) return this.library;
     this.scanning = true;
     try {
-      const ignore = new Set(this.state.ignoreDirs.map((s) => s.toLowerCase()));
+      const ignore = new Set([...this.state.ignoreDirs.map((s) => s.toLowerCase()), 'ai-log']); // ai-log: results the kit put back into log
       const files = [];
       const walk = (dir, depth) => {
         let ents;
@@ -139,6 +145,10 @@ class Project extends EventEmitter {
         }
       };
       for (const f of this.folderPaths()) walk(f, 0);
+      for (const f of this.state.files || []) {
+        const abs = path.resolve(this.root, f);
+        try { if (isVideoFile(abs) && fs.statSync(abs).isFile()) files.push(abs); } catch { /* moved or deleted: it simply is not listed */ }
+      }
 
       const dirCache = new Map();
       const listDir = (d) => {
@@ -199,13 +209,14 @@ class Project extends EventEmitter {
         e.marks = m.marks || [];
         e.cutRanges = m.cuts || [];
         // generated versions of this take (files on disk or links to the canvas)
-        e.ai = (m.ai || []).map((a) => ({ ...a, name: a.kind === 'file' ? path.basename(a.path) : a.label, missing: a.kind === 'file' && !fs.existsSync(a.path) }));
+        e.ai = this._aiView(m);
         // what Claude read from the slate (kept only while the file is the one that was read)
         e.slate = m.slate && m.slate.sig === e.sig ? m.slate : null;
         e.orig =m.orig || (e.kind === 'raw' ? e.name : '');
         e.probe = probe && !probe.error ? probe : null;
         e.duration = e.probe ? e.probe.duration : 0;
         e.recordedAt = e.probe ? e.probe.recordedAt : '';
+        e.color = this.colorOf(e, m);
         // cut snippets sitting in <dir>/cuts/, each with what happened to it: uploaded to LetzAI, on the canvas
         const dirAbs = path.dirname(e.abs);
         const prefix = `${e.stem}-cut-`.toLowerCase();
@@ -260,10 +271,10 @@ class Project extends EventEmitter {
     if (this._probing) return;
     this._probing = true;
     try {
-      const todo = this.library.filter((e) => !this.probeCache[e.sig]);
+      const todo = this.library.filter((e) => this._probeStale(this.probeCache[e.sig]));
       let done = 0;
       await mapLimit(todo, 4, async (e) => {
-        try { this.probeCache[e.sig] = await ff.probe(e.abs); } catch (err) { this.probeCache[e.sig] = { error: err.message }; }
+        try { this.probeCache[e.sig] = await this._probe(e.abs); } catch (err) { this.probeCache[e.sig] = { error: err.message }; }
         done++;
         if (done % 6 === 0) this._applyProbes();
       });
@@ -277,7 +288,13 @@ class Project extends EventEmitter {
   _applyProbes() {
     for (const e of this.library) {
       const p = this.probeCache[e.sig];
-      if (p && !p.error) { e.probe = p; e.duration = p.duration; e.recordedAt = p.recordedAt; }
+      if (p && !p.error) {
+        e.probe = p; e.duration = p.duration; e.recordedAt = p.recordedAt;
+        e.color = this.colorOf(e, this.state.clips[e.key]);
+        // whether the snippets are current depends on the clip's colour profile, which is only known now
+        const m = this.state.clips[e.key];
+        e.cutStale = e.cutFiles.length > 0 && !!(m && m.cutSig) && m.cutSig !== this.cutSignature(e);
+      }
     }
     this.library.sort((a, b) => (a.recordedAt || '').localeCompare(b.recordedAt || '') || natCompare(a.name, b.name));
     this.emit('library');
@@ -293,11 +310,111 @@ class Project extends EventEmitter {
   async probeFile(abs) {
     const st = fs.statSync(abs);
     const sig = sigOf(st);
-    if (!this.probeCache[sig] || this.probeCache[sig].error) {
-      try { this.probeCache[sig] = await ff.probe(abs); } catch (e) { return { error: e.message }; }
+    if (this._probeStale(this.probeCache[sig]) || this.probeCache[sig].error) {
+      try { this.probeCache[sig] = await this._probe(abs); } catch (e) { return { error: e.message }; }
       this._saveProbeCache();
     }
     return this.probeCache[sig];
+  }
+
+  /** ffprobe plus what the camera wrote next to the clip (a Sony sidecar names the log curve). */
+  async _probe(abs) {
+    const p = await ff.probe(abs);
+    const sidecar = color.readSidecar(abs);
+    if (sidecar) p.sidecar = sidecar;
+    return p;
+  }
+
+  /** Not probed yet, or probed by an older kit that did not read colour. */
+  _probeStale(p) { return !p || (!p.error && p.v !== ff.PROBE_VERSION); }
+
+  // ---- colour -------------------------------------------------------------------
+  /**
+   * The profile a clip is treated as, and where that came from: set by hand, named by the file itself, or the
+   * film's default. A hint the file gives without naming the profile is only offered (`suggestion`).
+   */
+  colorOf(e, m) {
+    const known = (id) => id === color.REC709 || color.isLog(id);
+    const det = e.probe ? color.detect(e.probe) : null;
+    const own = m && m.color && known(m.color.input) ? m.color.input : '';
+    const def = known(this.state.color.defaultInput) ? this.state.color.defaultInput : '';
+    let input = ''; let source = '';
+    if (own) { input = own; source = 'user'; }
+    else if (det && det.sure && det.input) { input = det.input; source = 'detected'; }
+    else if (def) { input = def; source = 'default'; }
+    return {
+      input, source, log: color.isLog(input), label: color.labelOf(input),
+      range: color.decodeParams(e.probe).range,
+      why: source === 'detected' ? det.why : '',
+      suggestion: !input && det && !det.sure && det.input ? { input: det.input, label: color.labelOf(det.input), why: det.why } : null,
+      unsupported: det && det.unsupported ? det.unsupported : '',
+    };
+  }
+
+  lutDir() { return path.join(cfg.cacheDir(), 'luts'); }
+
+  /** How ffmpeg converts this clip to Rec.709, or null when it is not log footage. */
+  to709Of(e) {
+    if (!e.color || !e.color.log) return null;
+    const d = color.decodeParams(e.probe);
+    return { luts: color.lutFiles(this.lutDir(), e.color.input, 'to709', d.range), matrix: d.matrix, range: d.range };
+  }
+
+  /** Set (or clear, with '') the profile of some clips by hand. */
+  async applyColor(keys, input) {
+    const known = input === color.REC709 || color.isLog(input);
+    if (input && !known) throw httpError(400, 'Unknown camera profile.');
+    for (const key of keys || []) {
+      const e = this.byKey.get(key);
+      if (!e) continue;
+      const m = this.state.clips[key] || (this.state.clips[key] = {});
+      m.sig = e.sig;
+      if (input) m.color = { input }; else delete m.color;
+    }
+    this.scheduleSave();
+    await this.scan();
+    return { changed: (keys || []).length };
+  }
+
+  _aiView(m) {
+    return ((m && m.ai) || []).map((a) => ({
+      ...a,
+      name: a.kind === 'file' ? path.basename(a.path) : a.label,
+      missing: a.kind === 'file' && !fs.existsSync(a.path),
+      log: a.log && fs.existsSync(a.log.path) ? a.log : null,
+    }));
+  }
+
+  /**
+   * An AI result (a Rec.709 picture) written again in the take's own log encoding, so it can sit next to the camera
+   * originals under the same grade. A new 10-bit ProRes file in an ai-log folder beside the result; nothing is replaced.
+   */
+  async aiToLog(key, id, ctx) {
+    const e = this.entry(key);
+    const m = this.state.clips[key];
+    const a = m && (m.ai || []).find((x) => x.id === id);
+    if (!a) throw httpError(404, 'That AI result is not mapped to this take.');
+    if (!e.color || !e.color.log) throw httpError(400, 'This take has no camera log profile. Set one in Review first.');
+    if (a.kind !== 'file') throw httpError(400, 'Only a video file on this computer can be converted. Download the result first, then add it as a file.');
+    if (!fs.existsSync(a.path)) throw httpError(404, `The file is missing: ${a.path}`);
+    const info = await this.probeFile(a.path);
+    if (info.error) throw httpError(400, `Can't read ${path.basename(a.path)}.`);
+    const plate = color.decodeParams(e.probe);
+    const pc = (e.probe && e.probe.color) || {};
+    const outDir = path.join(path.dirname(a.path), 'ai-log');
+    const dst = path.join(outDir, `${path.basename(a.path, path.extname(a.path))}-${e.color.input}.mov`);
+    await ff.toLog(a.path, dst, {
+      // the result is a normal video: read it as tagged; the new file is stored the way the take's camera stores log
+      luts: color.lutFiles(this.lutDir(), e.color.input, 'toLog', 'tv'),
+      src: color.decodeParams(info),
+      out: { matrix: plate.matrix, tagSpace: plate.tagSpace, primaries: pc.primaries, transfer: pc.transfer },
+      duration: info.duration, signal: ctx && ctx.signal, onProgress: (f) => ctx && ctx.progress(f),
+    });
+    a.log = { path: dst, input: e.color.input, label: e.color.label, at: new Date().toISOString() };
+    this.scheduleSave();
+    e.ai = this._aiView(m);
+    this.emit('library');
+    return dst;
   }
 
   // ---- client view -----------------------------------------------------------
@@ -335,7 +452,7 @@ class Project extends EventEmitter {
 
   summary() {
     const s = this.state;
-    return { id: this.id, root: this.root, playback: s.playback, name: s.name, prefix: s.prefix, naming: s.naming, folders: s.folders, ignoreDirs: s.ignoreDirs, proxyDirs: s.proxyDirs, canvas: s.canvas, snippets: s.snippets, history: s.history.length };
+    return { id: this.id, root: this.root, playback: s.playback, name: s.name, prefix: s.prefix, naming: s.naming, folders: s.folders, files: s.files || [], ignoreDirs: s.ignoreDirs, proxyDirs: s.proxyDirs, canvas: s.canvas, snippets: s.snippets, color: s.color, history: s.history.length };
   }
 
   // ---- metadata ------------------------------------------------------------------
@@ -352,6 +469,10 @@ class Project extends EventEmitter {
     if ('cuts' in patch) {
       m.cuts = (patch.cuts || []).map((x) => ({ id: String(x.id || hash(Math.random())), in: Math.max(0, Number(x.in) || 0), out: Number(x.out) || 0, label: String(x.label || '').slice(0, 80) })).filter((x) => x.out > x.in).sort((a, b) => a.in - b.in);
     }
+    if ('color' in patch) {
+      const id = patch.color && patch.color.input;
+      if (id === color.REC709 || color.isLog(id)) m.color = { input: id }; else delete m.color;
+    }
     this.scheduleSave();
     let finalKey = key;
     if (this.state.naming.ratingInFilename && ('rating' in patch || 'print' in patch) && e.kind === 'shot') {
@@ -361,6 +482,7 @@ class Project extends EventEmitter {
     } else {
       // reflect immediately without a rescan
       Object.assign(e, { rating: m.rating || '', print: !!m.print, note: m.note || '', skip: !!m.skip, tags: m.tags || [], marks: m.marks || [], cutRanges: m.cuts || [] });
+      if ('color' in patch) { e.color = this.colorOf(e, m); e.cutStale = e.cutFiles.length > 0 && !!m.cutSig && m.cutSig !== this.cutSignature(e); }
       this.emit('library');
     }
     return this.toClient(this.byKey.get(finalKey) || e);
@@ -438,7 +560,7 @@ class Project extends EventEmitter {
     meta.sig = e.sig;
     if (!meta.orig && e.kind === 'raw') meta.orig = e.name;
     if (keepProxy) meta.proxy = this.keyOf(keepProxy);
-    if (newKey !== key) { this.state.clips[newKey] = meta; delete this.state.clips[key]; }
+    if (newKey !== key) { this.state.clips[newKey] = meta; delete this.state.clips[key]; this._filesFollow([{ from: key, to: newKey }]); }
     this.keyAfterRename = newKey;
     const entry = {
       id: hash(Math.random()), at: new Date().toISOString(), label: `${e.name} -> ${plan.name}`,
@@ -457,11 +579,19 @@ class Project extends EventEmitter {
    * each other. Returns the moves that were applied, for the undo record.
    */
   _moveMetas(list) {
+    this._filesFollow(list);
     const moving = list.filter((m) => m.from !== m.to && this.state.clips[m.from]);
     const taken = moving.map((m) => ({ ...m, data: this.state.clips[m.from] }));
     for (const m of taken) delete this.state.clips[m.from];
     for (const m of taken) this.state.clips[m.to] = m.data;
     return taken.map(({ from, to }) => ({ from, to }));
+  }
+
+  /** A clip that was added as a single file is listed by its path, so the list follows every rename. */
+  _filesFollow(list) {
+    if (!this.state.files || !this.state.files.length) return;
+    const to = new Map(list.map((x) => [x.from, x.to]));
+    this.state.files = this.state.files.map((f) => to.get(f) || f);
   }
 
   async undo() {
@@ -472,6 +602,7 @@ class Project extends EventEmitter {
     const pairs = h.moves.map((mv) => ({ from: this.absOf(mv.to), to: this.absOf(mv.from) })).filter((p) => fs.existsSync(p.from));
     await this._moveAll(pairs, { skipIfTargetBusy: true });
     this.state.history.shift(); // only now: if the files were busy, undo can be tried again
+    this._filesFollow(h.moves.map((mv) => ({ from: mv.to, to: mv.from })));
     this._moveMetas((h.metas || (h.meta ? [h.meta] : [])).map((m) => ({ from: m.to, to: m.from })));
     this.scheduleSave();
     await this.scan();
@@ -687,7 +818,10 @@ class Project extends EventEmitter {
 
   cutSignature(e) {
     const s = this.state.snippets;
-    return hash(JSON.stringify([this.planCuts(e).map((c) => [c.start.toFixed(2), c.len.toFixed(2)]), s.maxSeconds, s.height, s.lossless, e.size]));
+    const sig = [this.planCuts(e).map((c) => [c.start.toFixed(2), c.len.toFixed(2)]), s.maxSeconds, s.height, s.lossless, e.size];
+    // log footage cut as Rec.709: the profile is part of what the snippets are (other clips keep their old signature)
+    if (this.state.color.snippets && e.color && e.color.log) sig.push(`rec709:${e.color.input}:${color.LUT_VERSION}`);
+    return hash(JSON.stringify(sig));
   }
 
   /** Cut the take into snippets in <dir>/cuts. Up-to-date snippets are kept; stale ones are replaced. */
@@ -705,6 +839,7 @@ class Project extends EventEmitter {
       delete meta.assets; // uploads of the old snippets no longer match these files
     }
     const { height, lossless, encoder } = this.state.snippets;
+    const to709 = this.state.color.snippets ? this.to709Of(e) : null;
     const paths = [];
     for (let i = 0; i < plan.length; i++) {
       const c = plan[i];
@@ -712,14 +847,17 @@ class Project extends EventEmitter {
       paths.push(dst);
       ctx.progress(i / plan.length, `Cut ${i + 1} of ${plan.length}`);
       if (!stale && fs.existsSync(dst)) continue;
-      if (c.whole && !(height > 0 && e.probe && e.probe.height > height)) { fs.copyFileSync(e.abs, dst); continue; }
+      if (c.whole && !to709 && !(height > 0 && e.probe && e.probe.height > height)) { fs.copyFileSync(e.abs, dst); continue; }
       await ff.cut(e.abs, dst, {
         start: c.start, len: c.whole ? null : c.len, lossless, height: height > 0 && e.probe && e.probe.height > height ? height : 0,
-        preference: encoder, signal: ctx.signal, onProgress: (f) => ctx.progress((i + f) / plan.length, `Cut ${i + 1} of ${plan.length}`),
+        preference: encoder, color: to709, signal: ctx.signal, onProgress: (f) => ctx.progress((i + f) / plan.length, `Cut ${i + 1} of ${plan.length}`),
       });
     }
-    meta.cutSig = sig;
-    meta.cutPlan = plan.map((c) => ({ n: c.n, start: Math.round(c.start * 1000) / 1000, len: Math.round(c.len * 1000) / 1000 }));
+    // a save that ran while ffmpeg worked may have dropped this take's (until now empty) notes: put them back
+    if (this.state.clips[key] !== meta) this.state.clips[key] = Object.assign(this.state.clips[key] || {}, meta);
+    const live = this.state.clips[key];
+    live.cutSig = sig;
+    live.cutPlan = plan.map((c) => ({ n: c.n, start: Math.round(c.start * 1000) / 1000, len: Math.round(c.len * 1000) / 1000 }));
     this.scheduleSave();
     await this.scan();
     return paths;
@@ -991,7 +1129,7 @@ class Project extends EventEmitter {
     if ('duration' in patch && Number(patch.duration) > 0) a.duration = Number(patch.duration);
     this.scheduleSave();
     const e = this.byKey.get(key);
-    if (e) e.ai = (m.ai || []).map((x) => ({ ...x, name: x.kind === 'file' ? path.basename(x.path) : x.label, missing: x.kind === 'file' && !fs.existsSync(x.path) }));
+    if (e) e.ai = this._aiView(m);
     this.emit('library');
     return a;
   }
@@ -1004,7 +1142,7 @@ class Project extends EventEmitter {
     if (!m.ai.length) delete m.ai;
     this.scheduleSave();
     const e = this.byKey.get(key);
-    if (e) e.ai = (m.ai || []).map((x) => ({ ...x, name: x.kind === 'file' ? path.basename(x.path) : x.label, missing: x.kind === 'file' && !fs.existsSync(x.path) }));
+    if (e) e.ai = this._aiView(m);
     this.emit('library');
   }
 
@@ -1123,10 +1261,15 @@ class Project extends EventEmitter {
       if (patch.naming.ratingInFilename != null) s.naming.ratingInFilename = !!patch.naming.ratingInFilename;
     }
     if (Array.isArray(patch.folders)) s.folders = patch.folders.map((f) => this.relOrAbs(f));
+    if (Array.isArray(patch.files)) s.files = [...new Set(patch.files.map((f) => String(f || '').trim()).filter((f) => f && isVideoFile(f)).map((f) => this.relOrAbs(f)))];
     if (Array.isArray(patch.ignoreDirs)) s.ignoreDirs = patch.ignoreDirs.map((x) => String(x).trim()).filter(Boolean);
     if (patch.playback && patch.playback.prepare != null) {
       s.playback.prepare = !!patch.playback.prepare;
       if (!s.playback.prepare) this.jobs.cancelBackground('proxy'); else setTimeout(() => this.autoProxy(), 0);
+    }
+    if (patch.color) {
+      if (patch.color.snippets != null) s.color.snippets = !!patch.color.snippets;
+      if (patch.color.defaultInput != null) { const id = String(patch.color.defaultInput); s.color.defaultInput = id === color.REC709 || color.isLog(id) ? id : ''; }
     }
     if (patch.snippets) {
       const sn = patch.snippets;

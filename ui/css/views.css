@@ -370,3 +370,7 @@ details.fold > summary:hover, .insp-fold > summary:hover { color: var(--color); 
 
 .conn-status:empty { display: none; }
 .conn-row:has(+ .conn-status:empty) { border-bottom: 0; }
+
+/* camera log footage drawn as a normal picture: a canvas exactly over its video (see viewlut.js) */
+.lut-canvas { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: var(--media-stage-bg); pointer-events: none; }
+video.lut-under { opacity: 0; }

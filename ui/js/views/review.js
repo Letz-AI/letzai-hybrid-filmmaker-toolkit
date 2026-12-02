@@ -9,6 +9,7 @@ import { openRenameTakes, takesOfShot, takesOfScene } from '../renametakes.js';
 import { openSlateReader, aiName, aiReady } from '../slate.js';
 import { cutTakes, uploadItems, snippetSummary, snippetCard, openSnippet } from '../takeactions.js';
 import { openAddAi } from '../aiadd.js';
+import { attachView, colorInputs } from '../viewlut.js';
 
 const ls = {
   get(k, d) { try { const v = localStorage.getItem(`review.${k}`); return v == null ? d : JSON.parse(v); } catch { return d; } },
@@ -31,6 +32,9 @@ let unsubJobs = null;
 let docKey = null;
 let docProxy = null;
 let showAll = false;
+let viewWasOn = false;
+let viewA = null; let viewB = null; // the Rec.709 view of log footage, over each player
+let colors = null;                  // the camera profiles the kit knows
 let fileOpen = false;     // "File details" unfolded (kept across redraws)
 const navOpen = new Set();
 
@@ -242,6 +246,8 @@ function renderInspector() {
       ${S.info.key.set ? '' : html`<div class="faint" style="font-size:12px;margin-top:6px">Sending needs your LetzAI API key. <a href="#/settings/letzai">Add it in Settings</a>.</div>`}
     </div>` : ''}
 
+    ${colorSection(c)}
+
     <details class="insp-sec insp-fold" id="fileFold" ${fileOpen ? 'open' : ''}>
       <summary class="insp-label">File details</summary>
       ${p ? html`<div class="kvs">
@@ -255,6 +261,56 @@ function renderInspector() {
     </details>`);
 
   if (prevNote != null) { const nb = $('#noteBox', el); nb.focus(); nb.setSelectionRange(selStart, selStart); }
+  syncView();
+}
+
+// ---- colour: which camera profile the clip is in, and the normal-looking view of log footage ----------------
+const normOn = () => ls.get('norm', true);
+
+/** Draw log footage as Rec.709 over the players (or take the canvases away). */
+function syncView() {
+  const want = (c) => (c && c.color && c.color.log && normOn() ? c.color : null);
+  if (viewA) viewA.set(want(cur())).then(() => {
+    if (!root || !viewA) return;
+    paintInfo();
+    // the hint under the switch says whether the preview is really on: draw it again when that changed
+    if (viewA.active !== viewWasOn) { viewWasOn = viewA.active; renderInspector(); }
+  });
+  if (viewB) viewB.set(want(compareKey ? clip(compareKey) : null));
+}
+
+function colorSection(c) {
+  const col = c.color || {};
+  if (!colors) return '';
+  const own = col.source === 'user' ? col.input : '';
+  const auto = col.source === 'detected' || col.source === 'default' ? `Automatic: ${col.label}` : 'Not set (shown as it is)';
+  const sameFolder = clips().filter((x) => x.dir === c.dir).length;
+  const vendors = [...new Set(colors.inputs.map((i) => i.vendor))];
+  return html`<div class="insp-sec" id="colorSec">
+      <div class="insp-label">Colour</div>
+      <select class="app-input" id="colSel" aria-label="Camera profile of this clip">
+        <option value="" ${own ? '' : 'selected'}>${auto}</option>
+        <option value="${colors.rec709}" ${own === colors.rec709 ? 'selected' : ''}>Display-ready (Rec.709)</option>
+        ${vendors.map((v) => html`<optgroup label="${v}">${colors.inputs.filter((i) => i.vendor === v).map((i) => html`<option value="${i.id}" ${own === i.id ? 'selected' : ''}>${i.label}</option>`)}</optgroup>`)}
+      </select>
+      <div class="faint" style="font-size:12px;margin-top:6px">${col.source === 'detected' ? col.why
+        : col.source === 'default' ? 'From this film’s default.'
+          : col.source === 'user' ? 'Set by hand.'
+            : col.unsupported ? `This clip is ${col.unsupported}, which the kit does not convert yet.`
+              : 'The file does not say how it was shot. If the picture looks flat and grey, pick the camera’s log profile.'}</div>
+      ${col.suggestion ? html`<div class="app-alert" style="margin-top:10px">${icon('info')}<div class="grow"><b>Looks like ${col.suggestion.label}</b><span>${col.suggestion.why}.</span></div><button class="app-btn app-btn--sm" data-col-use="${col.suggestion.input}">Use it</button></div>` : ''}
+      ${col.log ? html`
+        <label class="row" style="gap:8px;margin-top:12px;cursor:pointer"><input type="checkbox" class="app-check" id="colView" ${normOn() ? 'checked' : ''}><span class="grow">Show as a normal picture (Rec.709)</span><span class="kbd">N</span></label>
+        <div class="faint" style="font-size:12px;margin-top:6px">${viewA && !viewA.active && normOn() ? 'The preview is not available in this browser; the files are still converted. ' : ''}${S.info.project.color && S.info.project.color.snippets ? 'Snippets for LetzAI are cut as Rec.709. The camera file is never changed.' : 'Snippets are cut as they are (conversion is switched off for this film).'}</div>` : ''}
+      ${own && sameFolder > 1 ? html`<button class="app-btn app-btn--sm" id="colFolder" style="margin-top:10px" title="Set the same profile on every clip in this folder">${icon('folder', 14)}<span>Use for all ${sameFolder} clips in this folder</span></button>` : ''}
+    </div>`;
+}
+
+async function setColor(input, keys) {
+  try {
+    if (keys) await post('/api/color/apply', { keys, input });
+    else await patch('/api/clip', { key, patch: { color: { input } } });
+  } catch (e) { toastError(e); }
 }
 
 // ---- player ----------------------------------------------------------------------------------------
@@ -346,7 +402,7 @@ async function startPlayback(opts = {}) {
 function paintInfo() {
   const c = cur();
   const kinds = { original: 'Original', 'camera-proxy': 'Camera proxy', 'generated-proxy': 'Review proxy 720p' };
-  $('#infoA', root).textContent = c && c.probe ? `${kinds[pbInfo && pbInfo.kind] || ''}${pbInfo && pbInfo.kind ? ' · ' : ''}${c.probe.width}×${c.probe.height} ${c.probe.fps} fps` : '';
+  $('#infoA', root).textContent = c && c.probe ? `${kinds[pbInfo && pbInfo.kind] || ''}${pbInfo && pbInfo.kind ? ' · ' : ''}${c.probe.width}×${c.probe.height} ${c.probe.fps} fps${viewA && viewA.active ? ` · ${c.color.label} shown as Rec.709` : ''}` : '';
   const lbl = $('#lblA', root);
   lbl.textContent = c ? (c.kind === 'shot' ? `${c.scene}.${c.shot} · take ${c.take}` : c.orig || c.name) : '';
   lbl.classList.toggle('hide', !compareKey);
@@ -360,6 +416,7 @@ async function loadB() {
     const res = await loadPlayback(compareKey);
     if (res.pending) { toast('Preparing a review copy of the second take…'); B.removeAttribute('src'); return; }
     B.src = res.url; B.muted = true; B.load();
+    syncView();
   } catch (e) { toastError(e); }
 }
 
@@ -562,6 +619,10 @@ function bindPlayer() {
   // navigator
   on(root, 'click', '[data-nav-shot]', (e, b) => window.kitGo('review', b.dataset.navShot));
   on(root, 'click', '[data-nav-scene]', (e, b) => { const id = b.dataset.navScene; if (navOpen.has(id)) navOpen.delete(id); else navOpen.add(id); $('#rvNav', root).dataset.touched = '1'; renderNav(); });
+  on(root, 'change', '#colSel', async (e, s) => { await setColor(s.value); });
+  on(root, 'change', '#colView', (e, i) => { ls.set('norm', i.checked); renderInspector(); });
+  on(root, 'click', '[data-col-use]', (e, b) => setColor(b.dataset.colUse));
+  on(root, 'click', '#colFolder', async () => { const c = cur(); if (!c || !c.color.input) return; const keys = clips().filter((x) => x.dir === c.dir).map((x) => x.key); await setColor(c.color.input, keys); toast(`${c.color.label} set on ${plural(keys.length, 'clip')}.`, { type: 'success' }); });
   on(root, 'change', '#navUnrated', (e, i) => { ls.set('unrated', i.checked); renderNav(); });
   on(root, 'click', '#prevShot', () => stepShot(-1));
   on(root, 'click', '#renameMenu', (e, b) => {
@@ -641,6 +702,7 @@ function onKey(e) {
     case 'PageUp': handled(); stepTake(-1); break;
     case 'PageDown': handled(); stepTake(1); break;
     case 'c': case 'C': handled(); toggleCompare(); break;
+    case 'n': case 'N': handled(); ls.set('norm', !normOn()); renderInspector(); break;
     case 'f': case 'F': handled(); $('#stage', root).requestFullscreen?.(); break;
     case 't': case 'T': handled(); $('#bFocus', root).click(); break;
     case 's': case 'S': handled(); sendToCanvas(); break;
@@ -684,6 +746,8 @@ export default {
     if (args[0] !== k) { location.replace(`#/review/${encodeURIComponent(k)}`); }
     mount(el, SKELETON);
     bindPlayer();
+    viewA = attachView(A); viewB = attachView(B);
+    colorInputs().then((r) => { colors = r; if (root && root.querySelector('.review')) renderInspector(); }).catch(() => {});
     docKey = onKey; document.addEventListener('keydown', docKey, true);
     docProxy = (e) => { if (e.detail.key === key) startPlayback(); if (compareKey && e.detail.key === compareKey) loadB(); };
     document.addEventListener('kit:proxy', docProxy);
@@ -705,6 +769,9 @@ export default {
     if (docKey) document.removeEventListener('keydown', docKey, true);
     if (docProxy) document.removeEventListener('kit:proxy', docProxy);
     if (unsubJobs) unsubJobs();
+    if (viewA) viewA.destroy();
+    if (viewB) viewB.destroy();
+    viewA = viewB = null;
     root = A = B = null; key = null; compareKey = null; pending = null; pbInfo = null;
   },
 };

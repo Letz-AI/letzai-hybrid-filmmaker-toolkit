@@ -13,7 +13,8 @@ const PROVIDERS = {
     models: [
       { id: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5', note: 'Recommended: reads handwriting well at a fair price', prices: [{ in: 2, out: 10 }] },
       { id: 'claude-haiku-5-5', label: 'Claude Haiku 5.5', note: 'Fastest and cheapest; try it on clean, printed slates', prices: [{ in: 0.1, out: 0.5 }] },
-      { id: 'claude-opus-5-5', label: 'Claude Opus 5.5', note: 'Most careful, for messy or tilted slates; costs the most', prices: [{ in: 4, out: 20 }] },
+      { id: 'claude-opus-5-5', label: 'Claude Opus 5.5', note: 'Most careful, for messy or tilted slates; costs more', prices: [{ in: 4, out: 20 }] },
+      { id: 'claude-fable-5-2', label: 'Claude Fable 5.2', note: 'Anthropic’s most capable model, for slates nothing else can read; costs twice as much as Opus', prices: [{ in: 8, out: 40 }] },
     ],
   },
   openai: {

@@ -5,6 +5,7 @@ import { get, post } from '../api.js';
 import { S, clip, allClips } from '../store.js';
 import { toast, toastError, openMenu } from '../ui.js';
 import { openAddAi } from '../aiadd.js';
+import { attachView } from '../viewlut.js';
 
 const ls = {
   get(k, d) { try { const v = localStorage.getItem(`compare.${k}`); return v == null ? d : JSON.parse(v); } catch { return d; } },
@@ -20,6 +21,7 @@ let rate = 1; let raf = 0;
 let pend = { orig: null, ai: null };
 let docKey = null; let docProxy = null;
 let tok = 0;
+let viewO = null; // a log take is shown as Rec.709, so both sides are the same kind of picture
 
 const cur = () => (key ? clip(key) : null);
 const rec = () => { const c = cur(); return c ? (c.ai || []).find((a) => a.id === aiId) || null : null; };
@@ -133,6 +135,13 @@ function renderInsp() {
       <div class="insp-label">Note</div>
       <textarea class="app-input" id="iNote" rows="3" placeholder="Add a note…" spellcheck="true">${a.note || ''}</textarea>
     </div>
+    ${c.color && c.color.log ? html`<div class="insp-sec">
+      <div class="insp-label">Back to camera log</div>
+      <div class="faint" style="font-size:12px">The take is ${c.color.label}. This writes the AI result again in that encoding, as a new 10-bit ProRes file next to it, so it cuts in with the camera files under the same grade. It is an estimate: the result is an 8-bit picture, and where it is pure white there is no detail to bring back.</div>
+      ${a.log ? html`<div class="row" style="gap:8px;margin-top:10px"><span class="app-chip xs app-chip--success">${icon('checkCircle', 12)} written</span><span class="grow faint ellipsis" style="font-size:12px" title="${a.log.path}">${a.log.path.split(/[\\/]/).pop()}</span><button class="app-btn app-btn--sm" id="iLogReveal">${icon('folder', 14)}<span>Show</span></button></div>` : ''}
+      <button class="app-btn app-btn--sm" id="iToLog" style="margin-top:10px" ${a.kind === 'file' && !a.missing ? '' : 'disabled'} title="${a.kind === 'file' ? '' : 'Download the result first and add it as a file'}">${icon('regenerate', 14)}<span>${a.log ? 'Write again' : `Write as ${c.color.label}`}</span></button>
+      ${a.kind === 'file' ? '' : html`<div class="faint" style="font-size:12px;margin-top:6px">Only a video file on this computer can be converted. Download the result and add it as a file.</div>`}
+    </div>` : ''}
     <div class="insp-sec"><div class="row wrap" style="gap:8px">
       ${a.kind === 'file' ? html`<button class="app-btn app-btn--sm" id="iReveal">${icon('folder', 14)}<span>Show file</span></button>` : ''}
       <button class="app-btn app-btn--sm" id="iAddMore">${icon('plus', 14)}<span>Add another</span></button>
@@ -162,7 +171,8 @@ function applyLayout() {
   $('#tagO', root).classList.toggle('right', mode !== 'side' && swap);
   $('#tagA', root).classList.toggle('right', mode !== 'side' && !swap);
   // names on the tags
-  $('#tagO', root).textContent = 'Original';
+  $('#tagO', root).textContent = viewO && viewO.active ? 'Original · shown as Rec.709' : 'Original';
+  if (viewO) viewO.refit();
   $('#tagA', root).textContent = (rec() && rec().label) || 'AI';
   $('#tagO', root).classList.toggle('hide', mode === 'diff');
   $('#tagA', root).classList.toggle('hide', mode === 'diff');
@@ -174,6 +184,13 @@ function applyLayout() {
 }
 
 function setPos(p) { pos = clamp(p, 0, 100); applyLayout(); }
+
+/** A log take is drawn as Rec.709 under the comparison, or the difference would mostly be the grade. */
+function syncPlate() {
+  const c = cur();
+  if (!viewO) return;
+  viewO.set(c && c.color && c.color.log ? c.color : null).then(() => { if (root && root.querySelector('.cmp')) applyLayout(); });
+}
 
 // ---- loading the two videos ---------------------------------------------------------------------------
 function overlay(content) {
@@ -194,6 +211,7 @@ async function loadOriginal(my) {
     if (my !== tok) return;
     if (r.pending) { pend.orig = { jobId: r.jobId }; vO.removeAttribute('src'); vO.load(); refreshOverlay(); return; }
     pend.orig = null; vO.src = r.url; vO.load(); refreshOverlay();
+    syncPlate();
   } catch (e) { overlay(html`<div class="ovl-card err">${icon('alert')}<div><b>Can’t load the original</b><div class="muted">${e.message}</div></div></div>`); }
 }
 async function loadAi(my) {
@@ -300,6 +318,7 @@ export default {
     if (args[0] !== k || args[1] !== id) location.replace(`#/compare/${enc(k)}/${enc(id)}`);
     mount(el, SKELETON);
     vO = $('#vO', el); vA = $('#vA', el);
+    viewO = attachView(vO);
     mode = ls.get('mode', 'wipe'); swap = ls.get('swap', false); loop = ls.get('loop', true); fit = ls.get('fit', 'contain'); pos = ls.get('pos', 50); rate = 1;
     bind();
     docKey = onKey; document.addEventListener('keydown', docKey, true);
@@ -327,6 +346,8 @@ export default {
     if (vO) { vO.pause(); vO.removeAttribute('src'); vO.load(); }
     if (docKey) document.removeEventListener('keydown', docKey, true);
     if (docProxy) document.removeEventListener('kit:proxy', docProxy);
+    if (viewO) viewO.destroy();
+    viewO = null;
     root = vO = vA = null; key = aiId = null; pend = { orig: null, ai: null };
   },
 };
@@ -387,6 +408,11 @@ function bind() {
   on(root, 'click', '#nudgeBack', () => setStart((rec().originalStart || 0) - 1 / origFps()));
   on(root, 'click', '#nudgeFwd', () => setStart((rec().originalStart || 0) + 1 / origFps()));
   on(root, 'click', '#iReveal', () => post('/api/reveal', { path: rec().path }).catch(toastError));
+  on(root, 'click', '#iToLog', async (e, b) => {
+    b.disabled = true;
+    try { await post('/api/ai/tolog', { key, id: aiId }); toast('Writing the log version. Follow it in the queue.', { type: 'success' }); } catch (err) { toastError(err); b.disabled = false; }
+  });
+  on(root, 'click', '#iLogReveal', () => post('/api/reveal', { path: rec().log.path }).catch(toastError));
   on(root, 'click', '#iRemove', async () => {
     const id = aiId;
     try { await post('/api/ai/remove', { key, id }); toast('Removed. The video file was not touched.', { type: 'success' }); } catch (e) { toastError(e); }

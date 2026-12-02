@@ -16,6 +16,7 @@ const canvas = require('./lib/canvas');
 const vision = require('./lib/vision');
 const slate = require('./lib/slate');
 const { httpError } = require('./lib/util');
+const colorLib = require('./lib/color');
 
 
 const UI_DIR = path.join(__dirname, '..', 'ui');
@@ -231,6 +232,18 @@ function createServer({ token, port, app: injected }) {
       return { job: app.jobs.add({ lane: 'misc', title: 'Copy selects', detail: dest, run: (ctx) => p.copySelects(dest, ctx) }).id };
     },
 
+    'GET /api/color': async () => ({ inputs: colorLib.INPUTS.map(({ id, label, vendor }) => ({ id, label, vendor })), rec709: colorLib.REC709 }),
+    'GET /api/color/preview': async ({ url }) => {
+      const id = url.searchParams.get('input');
+      if (!colorLib.isLog(id)) throw httpError(400, 'Unknown camera profile.');
+      return colorLib.previewData(id, url.searchParams.get('range') === 'pc' ? 'pc' : 'tv');
+    },
+    'POST /api/color/apply': async ({ body }) => app.requireProject().applyColor(Array.isArray(body.keys) ? body.keys : [], String(body.input || '')),
+    'POST /api/ai/tolog': async ({ body }) => {
+      const p = app.requireProject();
+      const e = p.entry(body.key);
+      return { job: app.jobs.add({ lane: 'cut', title: `Back to log · ${e.name}`, dedupeKey: `tolog:${body.key}:${body.id}`, run: (ctx) => p.aiToLog(body.key, body.id, ctx) }).id };
+    },
     'POST /api/ai/add': async ({ body }) => ({ added: await app.requireProject().addAi(body.key, body.items) }),
     'POST /api/ai/update': async ({ body }) => ({ ai: app.requireProject().updateAi(body.key, body.id, body.patch || {}) }),
     'POST /api/ai/remove': async ({ body }) => { app.requireProject().removeAi(body.key, body.id); return { ok: true }; },

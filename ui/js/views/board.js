@@ -1,7 +1,7 @@
 // The Dashboard (route #/board): the plan laid over what was shot. Which shots are covered, which are missing, which need a decision.
 import { html, icon, mount, on, $, $$, fmtDur, fmtClock, fmtDay, plural, clamp, debounce } from '../lib.js';
 import { get, post, patch } from '../api.js';
-import { S, scenes, totals, clips, allClips, takesOf, clip, folders, folderLabel, hasManyFolders, setFolderFilter, loadInfo, failedSends, subscribeJobs } from '../store.js';
+import { S, scenes, totals, clips, allClips, takesOf, clip, folders, folderLabel, hasManyFolders, setFolderFilter, loadInfo, loadLibrary, failedSends, subscribeJobs } from '../store.js';
 import { toast, toastError, openMenu } from '../ui.js';
 import { folderButton, folderChip, wireFolderControls } from '../folderpick.js';
 import { openRenameTakes, takesOfScene } from '../renametakes.js';
@@ -232,11 +232,12 @@ function render() {
           <div class="page-sub tnum">${S.filters.folder ? html`${folderChip()} · ` : ''}${plural(t.scenes, 'scene')} · ${plural(t.shots, 'shot')} · ${plural(t.takes, 'take')} · ${fmtDur(t.runtime)} of footage${clips().some((c) => c.kind === 'raw' && !c.skip) ? html` · <a href="#/ingest">${clips().filter((c) => c.kind === 'raw' && !c.skip).length} unnamed</a>` : ''}</div></div>
         <div class="page-actions">
           <button class="app-icon-btn" id="pageMenu" title="Shot list, scenes, exports">${icon('more', 18)}</button>
+          <button class="app-btn app-btn--outline" data-add-footage title="Add video files or a whole folder to this film. Nothing is copied or moved.">${icon('plus')}<span>Add footage</span></button>
           <button class="app-btn app-btn--primary" id="startReview" ${noClips ? 'disabled' : ''}>${icon('review')}<span>${toReviewKey ? `Review ${plural(t.toReview, 'shot')}` : 'Open review'}</span></button>
         </div>
       </div>
 
-      ${noClips ? html`<div class="app-empty surface"><div class="app-empty-title">No footage found yet</div><div class="app-empty-body">Looking in: ${p.folders.join(', ') || 'no folders'}</div><a class="app-btn app-btn--outline" href="#/settings/footage">Footage settings</a></div>` : html`
+      ${noClips ? html`<div class="app-empty surface"><div class="app-empty-title">No footage found yet</div><div class="app-empty-body">Looking in: ${p.folders.join(', ') || 'no folders'}</div><div class="row" style="gap:8px;justify-content:center"><button class="app-btn app-btn--primary" data-add-footage>${icon('plus')}<span>Add footage…</span></button><a class="app-btn app-btn--outline" href="#/settings/footage">Footage settings</a></div></div>` : html`
         <div id="discoverBanner">${discoverBanner()}</div>
         ${sendProblems()}
         <div class="toolbar">
@@ -299,6 +300,55 @@ export default {
       { label: 'Copy printed takes to a folder…', icon: 'folder', onClick: async () => { try { const r = await post('/api/pick-folder', { title: 'Copy printed takes to…' }); if (r.path) { await post('/api/selects', { dest: r.path }); toast('Copying printed takes. Follow it in the queue.', { type: 'success' }); } } catch (err) { toastError(err); } } },
     ], { align: 'end' }));
     wireFolderControls(el, on);
+    // the obvious way in: pick a folder, the film looks there from now on (the files stay where they are)
+    on(el, 'click', '[data-add-footage]', (e, b) => openMenu(b, [
+      { head: 'Add footage to this film' },
+      { label: 'Video files…', icon: 'video', onClick: () => addFiles(b) },
+      { label: 'A whole folder…', icon: 'folder', onClick: () => addFolder(b) },
+    ], { align: 'end' }));
+    // single clips: taken as they are, from wherever they sit (nothing is copied or moved)
+    const addFiles = async (b) => {
+      b.disabled = true;
+      try {
+        const r = await post('/api/pick-files', { title: 'Add video files', start: S.info.project.root });
+        if (!r.paths || !r.paths.length) return;
+        const before = new Set(S.byKey.keys()); // taken now: the live update can land before the answer does
+        const snap = await patch('/api/project', { files: [...(S.info.project.files || []), ...r.paths] });
+        await loadInfo();
+        const added = new Set((snap.clips || []).map((c) => c.key).filter((k) => !before.has(k)));
+        const n = added.size;
+        if (n <= 0) { toast('Those clips are already part of this film.'); return; }
+        // A new clip has no scene and shot yet, so "By scene" would not show it: go to the list where it is.
+        const unnamed = (snap.clips || []).filter((c) => added.has(c.key) && c.kind === 'raw').length;
+        await loadLibrary();
+        if (S.filters.folder) setFolderFilter('');
+        Object.assign(S.filters, { boardMode: 'clips', board: 'all', q: '' });
+        this.update();
+        toast(unnamed ? `${plural(n, 'clip')} added. ${unnamed === 1 ? 'It has' : 'They have'} no scene and shot yet, so ${unnamed === 1 ? 'it is' : 'they are'} listed under All clips.` : `${plural(n, 'clip')} added.`,
+          { type: 'success', timeout: 9000, link: unnamed ? { text: 'Name from the slate', onClick: () => window.kitGo('ingest') } : undefined });
+      } catch (err) { toastError(err); } finally { b.disabled = false; }
+    };
+    // a folder: the film looks there from now on, so clips that land in it later show up too
+    const addFolder = async (b) => {
+      b.disabled = true;
+      try {
+        const r = await post('/api/pick-folder', { title: 'Add a folder of footage', start: S.info.project.root });
+        if (!r.path) return;
+        const before = S.info.project.folders;
+        await patch('/api/project', { folders: [...before, r.path] });
+        await loadInfo();
+        // the server stores the path its own way (relative inside the film folder), so look for a repeat afterwards
+        const now = S.info.project.folders;
+        if (now.slice(0, -1).includes(now[now.length - 1])) {
+          await patch('/api/project', { folders: before });
+          await loadInfo();
+          toast('That folder is already part of this film.');
+          return;
+        }
+        toast('Footage folder added. Scanning…', { type: 'success' });
+        discover();
+      } catch (err) { toastError(err); } finally { b.disabled = false; }
+    };
     on(el, 'click', '[data-act="open-folder"]', (e, c) => { setFolderFilter(c.dataset.path); S.filters.boardMode = 'scenes'; });
     on(el, 'click', '[data-add-folder]', async (e, b) => { b.disabled = true; try { await patch('/api/project', { folders: [...S.info.project.folders, b.dataset.addFolder] }); await loadInfo(); toast('Folder added. Scanning…', { type: 'success' }); discover(); } catch (err) { toastError(err); b.disabled = false; } });
     on(el, 'click', '[data-act="toggle-scene"]', (e, b) => { const id = b.dataset.scene; if (collapsed.has(id)) collapsed.delete(id); else collapsed.add(id); saveCollapsed(); this.update(); e.stopPropagation(); });

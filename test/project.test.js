@@ -156,3 +156,34 @@ test('cutting never leaves a runt snippet at the end: a leftover under a second 
   assert.ok(Math.abs(long[2].start + long[2].len - 60.1) < 1e-9, 'nothing at the end is lost');
   assert.deepEqual(lens(plan(20, 30)), [20]);                       // shorter than the limit: one piece, untouched
 });
+
+test('single clips can be added from anywhere, and the list follows renames and undo', { skip }, async () => {
+  const film = path.join(tmp, 'film-files');
+  const elsewhere = path.join(tmp, 'elsewhere');
+  fs.mkdirSync(film, { recursive: true }); fs.mkdirSync(elsewhere, { recursive: true });
+  const loose = path.join(elsewhere, 'C0042.mov');
+  makeClip(loose, 2, 'loose');
+  makeClip(path.join(elsewhere, 'C0043.mov'), 2, 'not added');
+  fs.writeFileSync(path.join(elsewhere, 'notes.txt'), 'x');
+
+  const p = await Project.create(film, { name: 'Files', prefix: 'Files', folders: [] }, { jobs: new Jobs() });
+  await p.updateSettings({ files: [loose, loose, path.join(elsewhere, 'notes.txt')] });
+  assert.deepEqual(p.state.files, [loose], 'listed once, and only videos');
+  assert.deepEqual(p.library.map((e) => e.name), ['C0042.mov'], 'only the chosen clip, not its neighbours');
+  assert.deepEqual(p.summary().files, [loose]);
+  await waitProbes(p);
+
+  const r = await p.renameClip(p.library[0].key, { scene: '1', shot: '1', take: 1 });
+  assert.equal(p.library.length, 1, 'still in the film after the rename');
+  assert.equal(p.library[0].name, 'Files-scene1-shot1-take1.mov');
+  assert.deepEqual(p.state.files, [r.key]);
+  await p.undo();
+  assert.deepEqual(p.library.map((e) => e.name), ['C0042.mov']);
+  assert.deepEqual(p.state.files, [loose]);
+
+  fs.unlinkSync(loose);
+  await p.scan();
+  assert.equal(p.library.length, 0, 'a deleted file is simply not listed');
+  await p.updateSettings({ files: [] });
+  assert.deepEqual(p.state.files, []);
+});

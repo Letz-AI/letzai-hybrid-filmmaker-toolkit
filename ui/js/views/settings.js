@@ -76,7 +76,7 @@ function filmPage(p) {
 function footagePage(p) {
   return html`
     ${card('', html`
-      <div class="folder-list">${p.folders.map((f, i) => html`<div class="row folder-row"><span class="grow tnum" title="${f}">${f}</span><button class="app-icon-btn app-icon-btn--sm" data-rmf="${i}" title="Remove this folder from the project">${icon('close', 14)}</button></div>`)}${p.folders.length ? '' : html`<div class="faint" style="padding:8px">No folders yet.</div>`}</div>
+      <div class="folder-list">${p.folders.map((f, i) => html`<div class="row folder-row"><span class="grow tnum" title="${f}">${f}</span><button class="app-icon-btn app-icon-btn--sm" data-rmf="${i}" title="Remove this folder from the project">${icon('close', 14)}</button></div>`)}${p.folders.length ? '' : html`<div class="faint" style="padding:8px">No folders yet.</div>`}${(p.files || []).map((f, i) => html`<div class="row folder-row"><span class="grow tnum" title="${f}">${icon('video', 14)} ${f}</span><button class="app-icon-btn app-icon-btn--sm" data-rmfile="${i}" title="Remove this clip from the project (the file stays where it is)">${icon('close', 14)}</button></div>`)}</div>
       ${found.length ? html`<div class="app-alert app-alert--warning">${icon('folder')}<div class="grow"><b>New footage found</b>${found.map((f) => html`<div class="row" style="gap:8px;margin-top:6px"><span class="grow"><b style="display:inline">${f.name}</b> <span class="faint">· ${plural(f.clips, 'clip')}</span></span><button class="app-btn app-btn--sm" data-add-found="${f.path}">${icon('plus', 14)}<span>Add</span></button></div>`)}</div></div>` : ''}
       <div class="row"><button class="app-btn app-btn--sm" id="addFolder">${icon('plus', 14)}<span>Add a folder</span></button><button class="app-btn app-btn--sm" id="rescan">${icon('regenerate', 14)}<span>Rescan</span></button></div>
       <div class="app-hint">Subfolders are included.</div>`)}
@@ -216,6 +216,7 @@ export default {
     on(el, 'click', '[data-theme-pick]', (e, b) => { setTheme(b.dataset.themePick); draw(); });
     on(el, 'click', '#addFolder', async () => { try { const r = await post('/api/pick-folder', { title: 'Add a footage folder', start: proj().root }); if (r.path) { await save({ folders: [...proj().folders, r.path] }); } } catch (e) { toastError(e); } });
     on(el, 'click', '[data-rmf]', async (e, b) => { const f = proj().folders.filter((_, i) => i !== +b.dataset.rmf); await save({ folders: f }); });
+    on(el, 'click', '[data-rmfile]', async (e, b) => { await save({ files: (proj().files || []).filter((_, i) => i !== +b.dataset.rmfile) }); });
     on(el, 'click', '#rescan', async () => { try { await post('/api/rescan'); toast('Folders rescanned.', { type: 'success' }); look(); } catch (e) { toastError(e); } });
     on(el, 'click', '#prepProxies', async () => { try { const r = await post('/api/proxies', {}); toast(r.queued ? `Preparing ${plural(r.queued, 'review copy', 'review copies')}. Follow it in the queue.` : 'Nothing needs a review copy.', { type: 'success' }); } catch (e) { toastError(e); } });
     on(el, 'click', '#importLog', async () => { try { const r = await post('/api/import-log', {}); toast(`Imported ${plural(r.applied, 'take')} from ${plural(r.rows, 'log row')}.`, { type: 'success' }); } catch (e) { toastError(e); } });

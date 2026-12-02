@@ -66,6 +66,11 @@ function runCapture(bin, args, { signal, timeout } = {}) {
   });
 }
 
+// Bump when probe() returns more than before: cached results of an older version are read again.
+const PROBE_VERSION = 2;
+// Tags a camera may use to say which log curve and gamut a clip was shot in (only the colour detection reads them).
+const COLOR_TAG = /arri|blackmagic|gamma|gamut|log|lut|look|colou?r/i;
+
 /** ffprobe -> the handful of fields the kit cares about (including Blackmagic / Apple camera tags). */
 async function probe(file) {
   const loc = locate();
@@ -84,7 +89,15 @@ async function probe(file) {
   let h = v.height || 0;
   if (rotation === 90 || rotation === 270) [w, h] = [h, w];
   const loc6709 = /([+-]\d+(?:\.\d+)?)([+-]\d+(?:\.\d+)?)/.exec(t('com.apple.quicktime.location.ISO6709') || '');
+  const vendorTags = {};
+  for (const [k, val] of Object.entries(tags)) {
+    if (Object.keys(vendorTags).length >= 40) break;
+    if (COLOR_TAG.test(k) && typeof val === 'string' && val.length <= 120) vendorTags[k] = val;
+  }
   return {
+    v: PROBE_VERSION,
+    color: { transfer: v.color_transfer || '', primaries: v.color_primaries || '', space: v.color_space || '', range: v.color_range || '' },
+    vendorTags,
     duration: Number(j.format && j.format.duration) || Number(v.duration) || 0,
     width: w,
     height: h,
@@ -210,6 +223,45 @@ async function makeProxyWith(src, dst, { duration, onProgress, signal, preferenc
   await runToFile(args, dst, { duration, onProgress, signal });
 }
 
+// ---- colour ----------------------------------------------------------------------------------------------------------
+// A path inside a filter description: forward slashes, and the drive colon escaped.
+const filterPath = (p) => String(p).split('\\').join('/').replace(/:/g, '\\:').replace(/'/g, "\\'");
+
+/**
+ * The filters that convert a picture: YCbCr -> RGB (float) with the matrix and range the file really uses, then
+ * the three tables of color.lutFiles (curve, matrix, curve), and back to YCbCr. Nothing here guesses: the caller says how the file is stored.
+ */
+function lutChain({ luts, matrix, range }, { outMatrix = 'bt709', pixFmt, params }) {
+  return [
+    `scale=in_color_matrix=${matrix || 'bt709'}:in_range=${range === 'pc' ? 'pc' : 'tv'}`,
+    'format=gbrpf32le',
+    `lut1d=file='${filterPath(luts.curveIn)}':interp=linear`,
+    `lut3d=file='${filterPath(luts.matrix)}':interp=tetrahedral`,
+    `lut1d=file='${filterPath(luts.curveOut)}':interp=linear`,
+    `scale=out_color_matrix=${outMatrix}:out_range=tv`,
+    `format=${pixFmt}`,
+    `setparams=${params}`,
+  ];
+}
+const REC709_PARAMS = 'range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709';
+const REC709_FLAGS = ['-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv'];
+
+/**
+ * A Rec.709 picture (an AI result) put into a camera's log encoding: 10-bit ProRes 422 HQ, so the stretched
+ * highlights have somewhere to go. `src` says how the input is stored, `out` which YCbCr matrix the camera files use.
+ */
+async function toLog(src, dst, { luts, src: from = {}, out = {}, duration, onProgress, signal } = {}) {
+  // The file carries the camera original's own tags (a QuickTime file only stores them as a complete set, so a
+  // missing one falls back to bt709, which is also what most cameras write on their log files).
+  const space = out.tagSpace || 'bt709';
+  const prim = ['bt709', 'bt2020', 'smpte170m', 'bt470bg', 'smpte432'].includes(out.primaries) ? out.primaries : 'bt709';
+  const trc = ['bt709', 'smpte170m', 'bt2020-10', 'iec61966-2-1'].includes(out.transfer) ? out.transfer : 'bt709';
+  const vf = lutChain({ luts, matrix: from.matrix, range: from.range }, { outMatrix: out.matrix || 'bt709', pixFmt: 'yuv422p10le', params: `range=tv:colorspace=${space}:color_primaries=${prim}:color_trc=${trc}` });
+  const args = ['-y', '-i', src, '-map', '0:v:0', '-map', '0:a:0?', '-vf', vf.join(','), '-c:v', 'prores_ks', '-profile:v', '3', '-vendor', 'apl0',
+    '-colorspace', space, '-color_primaries', prim, '-color_trc', trc, '-color_range', 'tv', '-c:a', 'pcm_s16le', '-sn', '-dn'];
+  await runToFile(args, dst, { duration, onProgress, signal });
+}
+
 /** One JPEG frame. */
 async function poster(src, t, dst, width = 480) {
   const loc = locate();
@@ -232,10 +284,11 @@ async function strip(src, from, to, count, dst, width = 320) {
 
 /**
  * Cut [start, start+len] out of src. `height` > 0 scales down (never up) and forces a re-encode;
- * `lossless` stream-copies (fast, keyframe-accurate only).
+ * `lossless` stream-copies (fast, keyframe-accurate only). `color` ({ luts, matrix, range }) converts log footage to
+ * Rec.709 on the way, which always re-encodes.
  */
-async function cut(src, dst, { start, len, lossless, height, onProgress, signal, preference }) {
-  const copy = lossless && !(height > 0);
+async function cut(src, dst, { start, len, lossless, height, onProgress, signal, preference, color }) {
+  const copy = lossless && !(height > 0) && !color;
   const args = ['-y'];
   if (!copy) args.push('-hwaccel', 'auto');
   args.push('-ss', start.toFixed(3), '-i', src);
@@ -244,7 +297,10 @@ async function cut(src, dst, { start, len, lossless, height, onProgress, signal,
   else {
     const enc = await pickEncoder(preference);
     args.push(...enc.hq);
-    if (height > 0) args.push('-vf', `scale=-2:min(ih\\,${height})`);
+    const vf = [];
+    if (height > 0) vf.push(`scale=-2:min(ih\\,${height})`);
+    if (color) { vf.push(...lutChain(color, { pixFmt: 'yuv420p', params: REC709_PARAMS })); args.push(...REC709_FLAGS); }
+    if (vf.length) args.push('-vf', vf.join(','));
     args.push('-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart');
   }
   await runToFile(args, dst, { duration: len, onProgress, signal });
@@ -255,4 +311,4 @@ function describeSystem() {
   return { platform: process.platform, arch: process.arch, node: process.version, cpus: os.cpus().length, ffmpeg: loc.ok ? { path: loc.ffmpeg, version: loc.version } : null };
 }
 
-module.exports = { locate, probe, makeProxy, poster, strip, cut, pickEncoder, browserSafe, runCapture, describeSystem };
+module.exports = { PROBE_VERSION, toLog, locate, probe, makeProxy, poster, strip, cut, pickEncoder, browserSafe, runCapture, describeSystem };

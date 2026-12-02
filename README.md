@@ -34,6 +34,7 @@ It is made for hybrid films: shoot real footage, sort it quickly, then bring the
 | **Rename** | Fix names later: one take, a whole shot, a whole scene, or any selection. |
 | **Folders** | A film is often several shoot days. Show one folder at a time, and get told when new footage turns up. |
 | **Compare** | Put an AI-generated version of a take next to the original: with a slider, side by side, as a cross-fade, or as a difference view. Both play in sync. |
+| **Camera log** | Footage shot in a log profile (S-Log3, V-Log, LogC3, Apple Log, Blackmagic Film Gen 5) is shown as a normal picture, and its snippets are cut as Rec.709 so LetzAI sees what you saw. An AI result can be written back in the camera's log encoding, to grade it with the camera files. The camera file is never changed. New and not yet checked against every camera: compare a converted take with your own LUT before you rely on it. |
 | **Snippets and LetzAI** | Cut takes into short snippets (up to 30 seconds), see them as cards, and upload them to LetzAI or place them on your LetzAI Canvas: whole takes or single snippets. Nothing is uploaded twice, and failed uploads can be retried. |
 
 ## Install
