@@ -289,21 +289,31 @@ async function strip(src, from, to, count, dst, width = 320) {
  */
 async function cut(src, dst, { start, len, lossless, height, onProgress, signal, preference, color }) {
   const copy = lossless && !(height > 0) && !color;
-  const args = ['-y'];
-  if (!copy) args.push('-hwaccel', 'auto');
-  args.push('-ss', start.toFixed(3), '-i', src);
-  if (len != null) args.push('-t', len.toFixed(3));
-  if (copy) args.push('-c', 'copy', '-avoid_negative_ts', 'make_zero');
-  else {
-    const enc = await pickEncoder(preference);
-    args.push(...enc.hq);
-    const vf = [];
-    if (height > 0) vf.push(`scale=-2:min(ih\\,${height})`);
-    if (color) { vf.push(...lutChain(color, { pixFmt: 'yuv420p', params: REC709_PARAMS })); args.push(...REC709_FLAGS); }
-    if (vf.length) args.push('-vf', vf.join(','));
-    args.push('-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart');
+  // A colour conversion reads the picture with the software decoder: its numbers have to be the file's own, and
+  // hardware ProRes decoding (ffmpeg 9.1) fails on some machines and returns a slightly different picture on others.
+  const build = (hw) => {
+    const args = ['-y'];
+    if (hw) args.push('-hwaccel', 'auto');
+    args.push('-ss', start.toFixed(3), '-i', src);
+    if (len != null) args.push('-t', len.toFixed(3));
+    if (copy) args.push('-c', 'copy', '-avoid_negative_ts', 'make_zero');
+    else {
+      args.push(...enc.hq);
+      const vf = [];
+      if (height > 0) vf.push(`scale=-2:min(ih\\,${height})`);
+      if (color) { vf.push(...lutChain(color, { pixFmt: 'yuv420p', params: REC709_PARAMS })); args.push(...REC709_FLAGS); }
+      if (vf.length) args.push('-vf', vf.join(','));
+      args.push('-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart');
+    }
+    return args;
+  };
+  const enc = copy ? null : await pickEncoder(preference);
+  const hw = !copy && !color;
+  try { await runToFile(build(hw), dst, { duration: len, onProgress, signal }); } catch (e) {
+    // a hardware decoder that cannot read the file must not cost the cut: once more in software
+    if (!hw || (signal && signal.aborted)) throw e;
+    await runToFile(build(false), dst, { duration: len, onProgress, signal });
   }
-  await runToFile(args, dst, { duration: len, onProgress, signal });
 }
 
 function describeSystem() {
