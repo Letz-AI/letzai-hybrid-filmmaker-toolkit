@@ -63,6 +63,9 @@ class App extends EventEmitter {
     const abs = path.resolve(String(root || ''));
     if (!fs.existsSync(abs) || !fs.statSync(abs).isDirectory()) throw httpError(404, `Folder not found: ${abs}`);
     if (!Project.exists(abs)) throw httpError(404, `No ${FILE_NAME} in that folder. Create a project there first.`, { code: 'no-project' });
+    // Flush pending changes of the open project before reading the file again; re-opening inside the
+    // save debounce would otherwise load the stale file and drop the latest ratings, prints and cuts.
+    if (this.project) await this.project.saveNow().catch(() => {});
     await this._attach(new Project(abs, { jobs: this.jobs }).load());
     return this.project;
   }
